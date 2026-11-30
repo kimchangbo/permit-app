@@ -885,7 +885,7 @@ def _pj_word_fix(s):
     import re as _re
     if not isinstance(s, str) or "<img" not in s:
         return s
-    s = _re.sub(r"<img\s+(<img\b[^>]*>)[^<>]*>", r"\1", s)
+    s = _re.sub(r"<img\b[^<>]*(<img\b[^>]*>)[^<>]*>", r"\1", s)   # 바깥 태그에 다른 속성 (id · width) 이 먼저 있어도 (14번)
     s = _re.sub(r"""<img\b[^>]*\bsrc\s*=\s*(?:""|'')[^>]*>""", "", s)
     if not s.lstrip().startswith("MIME-Version"):
         return s
@@ -918,7 +918,12 @@ def _pj_word_fix(s):
         w_ = _re.search(r"""\bwidth\s*=\s*["']?(\d+)""", tag)
         h_ = _re.search(r"""\bheight\s*=\s*["']?(\d+)""", tag)
         if w_ and h_:
-            return tag
+            if int(w_.group(1)) <= MAXW:
+                return tag
+            # 가로 · 세로가 다 있어도 쪽 폭 (600) 보다 넓으면 같은 비율로 줄임 (6번 긴 수식 그림)
+            tw = MAXW; th = max(1, int(round(int(h_.group(1)) * MAXW / int(w_.group(1)))))
+            tag = _re.sub(r"""\s+(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*'|\d+)""", "", tag)
+            return _re.sub(r"<img\b", f'<img width="{tw}" height="{th}"', tag, count=1)
         # 그림이 든 표 · 칸의 폭 (width:NN %) 만큼만 — Word 는 그림의 'width:100%' 를 무시해 좁은 칸의 그림이 칸 밖으로 잘림 (30번 : 40 % 칸)
         mx = MAXW
         pre = s[max(0, m.start() - 700):m.start()]
@@ -927,7 +932,7 @@ def _pj_word_fix(s):
             if o_ and cl_ not in pre[o_[-1].end():]:
                 p_ = _re.search(r"width\s*:\s*(\d+(?:\.\d+)?)\s*%", o_[-1].group(0))
                 if p_:
-                    mx = mx * float(p_.group(1)) / 100.0
+                    mx = mx * float(p_.group(1)) / 100.0 * (0.85 if tg_ == "td" else 1.0)   # 칸 안 그림은 조금 더 작게 — 옆 칸 수식이 넓으면 표가 쪽 밖으로 밀림 (19번)
         mx = int(max(120, mx - (16 if mx < MAXW else 0)))
         if w_:
             tw = min(int(w_.group(1)), mx)
@@ -4697,7 +4702,7 @@ def show_flows(n, has_old=False):
                 "color:#1e293b;font-size:0.88rem'>📌 아래 흐름도는 <b>현행 법령(2026.10 확인) 기준</b>으로 새로 작성한 도식입니다. "
                 "주황 상자 = 법정 기간 (보완기간·공휴일 등 제외 규정 별도), 점선 = 해당 시·선택 단계.</div>", unsafe_allow_html=True)
     for cap, png in flow_pngs(n):
-        st.image(png, caption=cap, use_container_width=True)
+        st.image(png, caption=cap, width="stretch")
     global _OLD_ON
     _OLD_ON = st.toggle("기존 참고 그림 보기 (구 자료 — 현행 법령과 다를 수 있음)", key=f"old_img_{n}") if has_old else False
 
@@ -5277,7 +5282,7 @@ def get_image_base64(path):
             return base64.b64encode(f.read()).decode("utf-8")
     return None
 
-@st.cache_data
+@st.cache_data(max_entries=2)
 def get_html_bytes(res_df):
     html = f"""
     <html>
@@ -5326,7 +5331,7 @@ def get_html_bytes(res_df):
     html += "</body></html>"
     return html.encode("utf-8")
 
-@st.cache_data
+@st.cache_data(max_entries=2)
 def get_docx_bytes(res_df):
     doc = Document()
     doc.add_heading('인허가 관련 법령 및 상세 가이드 종합 보고서', level=0)
@@ -5455,7 +5460,7 @@ with col1:
     edited_df = _pj_tset("tb_edited_df", st.data_editor(
         _pj_tbl("tb_edited_df", st.session_state['mapping_df']),
         num_rows="dynamic",
-        use_container_width=True,
+        width="stretch",
         height=650,
         column_config={
             "인허가명": st.column_config.TextColumn("인허가명", required=True),
@@ -5463,7 +5468,7 @@ with col1:
         }
     ))
     st.session_state['mapping_df'] = edited_df
-    update_btn = st.button("🚀 최신 법령 데이터 업데이트 실행", use_container_width=True, type="primary")
+    update_btn = st.button("🚀 최신 법령 데이터 업데이트 실행", width="stretch", type="primary")
 
 with col2:
     st.markdown(_H.format("📊 2. 법령 업데이트 결과 대시보드"), unsafe_allow_html=True)
@@ -5536,7 +5541,7 @@ with col2:
                 data=_law_xl_bytes,
                 file_name=f"인허가법령_보고서_{datetime.now():%Y%m%d}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
+                width="stretch"
             )
             
         with col_dl2:
@@ -5545,7 +5550,7 @@ with col2:
                 data=lambda _d=res_df: get_html_bytes(_d),   # [2026-11-16] 누를 때 만듦
                 file_name=f"인허가법령_종합보고서_{datetime.now():%Y%m%d}.html",
                 mime="text/html",
-                use_container_width=True
+                width="stretch"
             )
             
         with col_dl3:
@@ -5555,10 +5560,10 @@ with col2:
                     data=lambda _d=res_df: get_docx_bytes(_d),   # [2026-11-16] 누를 때 만듦
                     file_name=f"인허가법령_종합보고서_{datetime.now():%Y%m%d}.docx",
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    use_container_width=True
+                    width="stretch"
                 )
             else:
-                st.button("📝 MS Word 다운로드 (python-docx 미설치)", disabled=True, use_container_width=True)
+                st.button("📝 MS Word 다운로드 (python-docx 미설치)", disabled=True, width="stretch")
     else:
         st.info("👈 좌측 상단의 '업데이트 실행' 버튼을 먼저 눌러주세요.")
 
@@ -5698,7 +5703,7 @@ def _num(txt, mult=None):
     return v * (10000 if mult == "만" else (1000 if mult == "천" else 1))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=3)
 def parse_design_pdf(data):
     """설계보고서 PDF → 시설·규모·공사비·굴착깊이·면적·입지 키워드 추출 (근거 문장 포함)"""
     import re as _re
@@ -5789,7 +5794,7 @@ if sc_mode.startswith("📄"):
             _ed = st.data_editor(
                 pd.DataFrame(_rows, columns=["적용", "항목", "값", "단위", "다른 후보값", "근거 문장 (PDF)"]),
                 key=f"scope_pdf_ed_{abs(hash(_bytes[:2000])) % 10 ** 8}", num_rows="dynamic", hide_index=True,
-                use_container_width=True,
+                width="stretch",
                 column_config={
                     "적용": st.column_config.CheckboxColumn("적용", width="small", default=True),
                     "항목": st.column_config.SelectboxColumn("항목", options=list(_xunit), required=True, width="medium"),
@@ -6386,7 +6391,7 @@ with st.expander("📏 판정 기준표 (판정에 쓰는 기준값 · 근거 ·
     st.markdown("**판정에 아직 넣지 않은 것 (원문 확인 필요)**")
     st.markdown(kit_table(pd.DataFrame(SCOPE_TODO, columns=["번호", "확인할 것", "지금 처리"]), wrap=True), unsafe_allow_html=True)
 _rm = scope_roadmap_png(sc_df)
-st.image(_rm, caption="인허가 로드맵 (사업 단계별 배치, 상세 절차는 아래 가이드의 '6. 절차' 흐름도 참조)", use_container_width=True)
+st.image(_rm, caption="인허가 로드맵 (사업 단계별 배치, 상세 절차는 아래 가이드의 '6. 절차' 흐름도 참조)", width="stretch")
 st.caption("※ 판정은 입력값에 따른 1차 검토 결과입니다. '해당 가능' 항목은 각 시행령 별표의 규모 기준과 관계기관 사전협의로 최종 확인하십시오. "
            "기준일 : 2026.10 (해양이용영향평가법 2026.9.18 시행, 해상교통안전법, 기후에너지환경부 개편 반영).")
 _lk_rows = scope_links_rows(sc_df)
@@ -6410,7 +6415,7 @@ with st.expander("📅 인허가 일정표 (법정 검토 기간 기준)"):
     sc_sch, _sch_b_ = scope_schedule(sc_df, _sch_start, _sch_p, _sch_b, _sch_d, _done)
     sc_sch.attrs["tk"] = sc_tk
     if len(sc_sch):
-        st.image(scope_gantt_png(sc_sch, _sch_b_, f"인허가 일정표 — {sc_name}"), use_container_width=True)
+        st.image(scope_gantt_png(sc_sch, _sch_b_, f"인허가 일정표 — {sc_name}"), width="stretch")
         _left = sc_sch[~sc_sch["상태"].str.startswith("완료")]
         if len(_left):
             _first = _left.sort_values("_s").iloc[0]
