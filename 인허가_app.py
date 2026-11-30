@@ -876,6 +876,71 @@ def _pj_inline_mathjax(s):
     return rx.sub(lambda m: "<script id=\"MathJax-script\">/* MathJax 3.2.2 tex-svg (내장 — 인터넷 없이 수식 표시) */\n" + js + "\n</script>", s, count=1)
 
 
+def _pj_word_fix(s):
+    """[2026-11-30] 내려받는 Word 보고서 (.doc = HTML 묶음 문서) 의 그림 바로잡기 — Word 로 열어 확인한 문제 셋 :
+    ① 겹친 그림 태그 `<img <img src="cid:…"> style=…>` (그림 주소만 바꾸려다 태그째 넣어 생김) → 빈 틀 하나 + 본문에 섞인 글자. 안쪽 태그만 남김
+    ② 가로만 지정한 그림 — Word 가 세로를 원본 픽셀 크기로 잡아 세로로 늘어나고 쪽 밖으로 잘림. 붙은 그림의 실제 크기로 가로 (최대 600) · 세로를 같이 지정
+    ③ 주소가 빈 그림 태그 (`src=""`) → 빈 틀. 지움
+    묶음 문서가 아니거나 실패하면 그대로."""
+    import re as _re
+    if not isinstance(s, str) or "<img" not in s:
+        return s
+    s = _re.sub(r"<img\s+(<img\b[^>]*>)[^<>]*>", r"\1", s)
+    s = _re.sub(r"""<img\b[^>]*\bsrc\s*=\s*(?:""|'')[^>]*>""", "", s)
+    if not s.lstrip().startswith("MIME-Version"):
+        return s
+    size = {}
+
+    def _sz(cid):
+        if cid in size:
+            return size[cid]
+        size[cid] = None
+        m_ = _re.search(r"Content-ID:\s*<" + _re.escape(cid) + r">\s*\r?\n\s*\r?\n([A-Za-z0-9+/=\s]+?)(?:\r?\n--|\Z)", s)
+        if m_:
+            try:
+                import base64 as _b64, io as _io
+                from PIL import Image as _PI
+                size[cid] = _PI.open(_io.BytesIO(_b64.b64decode(_re.sub(r"\s+", "", m_.group(1))))).size
+            except Exception:  # noqa: BLE001
+                size[cid] = None
+        return size[cid]
+    MAXW = 600
+
+    def _fix(m):
+        tag = m.group(0)
+        c_ = _re.search(r"""\bsrc\s*=\s*["']cid:([^"']+)["']""", tag)
+        if not c_:
+            return tag
+        wh = _sz(c_.group(1))
+        if not wh or not wh[0]:
+            return tag
+        iw, ih = wh
+        w_ = _re.search(r"""\bwidth\s*=\s*["']?(\d+)""", tag)
+        h_ = _re.search(r"""\bheight\s*=\s*["']?(\d+)""", tag)
+        if w_ and h_:
+            return tag
+        # 그림이 든 표 · 칸의 폭 (width:NN %) 만큼만 — Word 는 그림의 'width:100%' 를 무시해 좁은 칸의 그림이 칸 밖으로 잘림 (30번 : 40 % 칸)
+        mx = MAXW
+        pre = s[max(0, m.start() - 700):m.start()]
+        for tg_, cl_ in (("table", "</table>"), ("td", "</td>")):
+            o_ = [x_ for x_ in _re.finditer(r"<" + tg_ + r"\b[^>]*>", pre)]
+            if o_ and cl_ not in pre[o_[-1].end():]:
+                p_ = _re.search(r"width\s*:\s*(\d+(?:\.\d+)?)\s*%", o_[-1].group(0))
+                if p_:
+                    mx = mx * float(p_.group(1)) / 100.0
+        mx = int(max(120, mx - (16 if mx < MAXW else 0)))
+        if w_:
+            tw = min(int(w_.group(1)), mx)
+        elif iw > mx:
+            tw = mx
+        else:
+            return tag                     # 작은 그림 (수식 등) 은 원래 크기 그대로
+        th = max(1, int(round(tw * ih / iw)))
+        tag = _re.sub(r"""\s+(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*'|\d+)""", "", tag)
+        return _re.sub(r"<img\b", f'<img width="{tw}" height="{th}"', tag, count=1)
+    return _re.sub(r"<img\b[^>]*>", _fix, s)
+
+
 def _pj_stamp_html(s, lines, inline_mj=False):
     import html as _h
     if inline_mj:
@@ -1083,12 +1148,19 @@ def _pj_stamp(data, fname, S=None):
             return _pj_stamp_docx(bytes(raw), lines)
         if ext in ("html", "htm", "doc"):
             _mj = ext in ("html", "htm")          # [2026-11-10] HTML 만 MathJax 내장 (Word 는 스크립트 안 돌림)
+            def _wf(t_):                         # [2026-11-30] Word 보고서 그림 바로잡기 (겹친 태그 · 세로 늘어남 · 빈 틀)
+                if ext != "doc":
+                    return t_
+                try:
+                    return _pj_word_fix(t_)
+                except Exception:  # noqa: BLE001
+                    return t_
             if isinstance(raw, str):
-                return _pj_stamp_html(raw, lines, _mj)
+                return _pj_stamp_html(_wf(raw), lines, _mj)
             if isinstance(raw, (bytes, bytearray)) and not bytes(raw[:8]).startswith(b"\xd0\xcf\x11\xe0"):
                 pre = b"\xef\xbb\xbf" if bytes(raw[:3]) == b"\xef\xbb\xbf" else b""
                 t = bytes(raw[len(pre):]).decode("utf-8")
-                return pre + _pj_stamp_html(t, lines, _mj).encode("utf-8")
+                return pre + _pj_stamp_html(_wf(t), lines, _mj).encode("utf-8")
         if ext == "json":
             import json as _js
             t = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
@@ -2973,12 +3045,65 @@ def _pj_patch_eqimg():
         tex = tex.replace(r"\dfrac", r"\frac").replace(r"\tfrac", r"\frac").replace(r"\therefore", r"\Rightarrow")
         tex = _re.sub(r"\\text\{([^}]*)\}", r"\\mathrm{\1}", tex)
         tex = _re.sub(r"\\(le|ge|ne)(?![a-zA-Z])", r"\\\1q", tex).replace(r"\fallingdotseq", r"\approx").replace(r"\coloneqq", "=")
-        for cand in (tex, tex.replace(r"\left", "").replace(r"\right", ""), _re.sub(r"\\mathrm\{[^}]*[가-힣][^}]*\}", "", tex)):
+        # [2026-11-30] 못 그리던 표기 — \implies · \frac12 (중괄호 없는 분수) · \begin{cases} (여러 줄) : 그리지 못하면 Word 보고서에 외부 주소가 그대로 남았음
+        tex = tex.replace(r"\implies", r"\Rightarrow").replace(r"\iff", r"\Leftrightarrow").replace(r"\dots", r"\ldots")
+        tex = _re.sub(r"\\lt(?![a-zA-Z])", "<", tex)
+        tex = _re.sub(r"\\gt(?![a-zA-Z])", ">", tex)
+        tex = _re.sub(r"\\frac\s*(\d)\s*(\d)", r"\\frac{\1}{\2}", tex)
+        tex = _re.sub(r"\\frac\s*(\d)\s*\{", r"\\frac{\1}{", tex)
+        tex = _re.sub(r"\\(?:big|Big|bigg|Bigg)[lr]?(?![a-zA-Z])", "", tex)
+
+        def _lines(t):
+            m_ = _re.search(r"\\begin\{(cases|aligned|array|matrix)\}(?:\{[^}]*\})?(.*?)\\end\{\1\}", t, _re.S)
+            if not m_:
+                return None
+            head, tail = t[:m_.start()].strip(), t[m_.end():].strip()
+            rows = [r_.replace("&", r"\quad ").strip() for r_ in _re.split(r"\\\\(?:\[[^\]]*\])?", m_.group(2)) if r_.strip()]
+            return ([head] if head else []) + [r"\quad " + r_ for r_ in rows] + ([tail] if tail else [])
+        # 수식 안의 한글 (아랫첨자 '압' · '인', 괄호 속 설명) — 수식 글꼴에 한글이 없어 빠지거나 네모로 나왔음 → 한글 글꼴을 찾아 그 글꼴로
+        rc_ = {}
+        if _re.search(r"[가-힣]", tex):
+            fam_ = None
             try:
-                fig = Figure(figsize=(0.1, 0.1))
-                fig.text(0, 0, f"${cand}$", fontsize=12)
-                buf = _io.BytesIO()
-                fig.savefig(buf, format="png", dpi=max(80, min(dpi, 200)), bbox_inches="tight", pad_inches=0.03, facecolor="white")
+                import os as _os2, sys as _sys2
+                from matplotlib import font_manager as _fm2
+                fam_ = getattr(_sys2, "_pj_kr_font", None)
+                if fam_ is None:
+                    here_ = _os2.path.dirname(_os2.path.abspath(__file__))
+                    for p_ in (_os2.path.join(here_, "NanumGothic.ttf"), _os2.path.join(_os2.path.dirname(here_), "NanumGothic.ttf"),
+                               _os2.path.join(_os2.getcwd(), "NanumGothic.ttf"), _os2.path.join(_os2.getcwd(), "pages", "NanumGothic.ttf")):
+                        if _os2.path.exists(p_):
+                            _fm2.fontManager.addfont(p_)
+                            fam_ = _fm2.FontProperties(fname=p_).get_name()
+                            break
+                    if fam_ is None:
+                        names_ = {f_.name for f_ in _fm2.fontManager.ttflist}
+                        fam_ = next((n_ for n_ in ("NanumGothic", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", "AppleGothic") if n_ in names_), "")
+                    _sys2._pj_kr_font = fam_
+            except Exception:  # noqa: BLE001
+                fam_ = None
+            if fam_:
+                tex = _re.sub(r"([가-힣]+)", r"\\mathrm{\1}", tex)
+                rc_ = {"mathtext.fontset": "custom", "mathtext.rm": fam_, "mathtext.it": "DejaVu Sans:italic", "mathtext.bf": "DejaVu Sans:bold"}
+        ml = _lines(tex)
+        nolr = lambda t: t.replace(r"\left", "").replace(r"\right", "")
+        nokr = lambda t: _re.sub(r"\\mathrm\{[^}]*[가-힣][^}]*\}", "", t)
+        cands = []
+        if ml:
+            cands += ["\n".join(f"${l_}$" for l_ in ml), "\n".join(f"${nolr(l_)}$" for l_ in ml), "\n".join(f"${nokr(nolr(l_))}$" for l_ in ml)]
+        else:
+            cands += [f"${tex}$", f"${nolr(tex)}$", f"${nokr(tex)}$", f"${nokr(nolr(tex))}$"]
+        # 끝내 못 그리면 수식 글자 그대로 (그림은 만들어 외부 주소가 남지 않게)
+        cands.append(_re.sub(r"\s+", " ", tex).replace("$", ""))
+        import matplotlib as _mpl2
+        for i_, cand in enumerate(cands):
+            try:
+                with _mpl2.rc_context(rc_):
+                    fig = Figure(figsize=(0.1, 0.1))
+                    last_ = (i_ == len(cands) - 1)
+                    fig.text(0, 0, cand, fontsize=12, parse_math=(not last_), **({"fontfamily": rc_["mathtext.rm"]} if (last_ and rc_) else {}))
+                    buf = _io.BytesIO()
+                    fig.savefig(buf, format="png", dpi=max(80, min(dpi, 200)), bbox_inches="tight", pad_inches=0.03, facecolor="white")
                 return buf.getvalue()
             except Exception:  # noqa: BLE001
                 continue
