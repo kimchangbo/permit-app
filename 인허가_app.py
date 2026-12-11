@@ -1627,8 +1627,9 @@ def _round(x, n):
     x, n = _num(x), int(_num(n))
     # Excel ROUND : half away from zero (부동소수 보정)
     from decimal import Decimal, ROUND_HALF_UP
-    d = Decimal(repr(abs(x))).quantize(Decimal(1).scaleb(-n), rounding=ROUND_HALF_UP) if n >= 0 else \
-        (Decimal(repr(abs(x))) / Decimal(10) ** (-n)).quantize(Decimal(1), rounding=ROUND_HALF_UP) * Decimal(10) ** (-n)
+    xs = format(abs(x), ".15g")          # [2026-12-11] Excel 은 유효숫자 15 자리로 본 뒤 반올림 (28.434999999999995 → 28.435 → 28.44)
+    d = Decimal(xs).quantize(Decimal(1).scaleb(-n), rounding=ROUND_HALF_UP) if n >= 0 else \
+        (Decimal(xs) / Decimal(10) ** (-n)).quantize(Decimal(1), rounding=ROUND_HALF_UP) * Decimal(10) ** (-n)
     return float(d) * (1 if x >= 0 else -1)
 
 
@@ -1905,7 +1906,31 @@ def _fn(bk, name, args):
     N = name.upper().replace("_XLFN.", "").replace("_XLWS.", "")
     a = args
     if N == "IF":
-        c = _bool(a[0]())
+        c0 = a[0]()
+        if isinstance(c0, (_Rng, _Arr)) and (c0.nr > 1 or c0.nc > 1):      # [2026-12-11] 조건이 배열이면 원소별 (배열 수식 {=MAX(IF(범위 조건, 범위))})
+            ca = c0.arr() if isinstance(c0, _Rng) else c0
+            tv = a[1]() if len(a) > 1 and a[1] is not None else True
+            fv = a[2]() if len(a) > 2 and a[2] is not None else False
+            ta = (tv.arr() if isinstance(tv, _Rng) else tv) if isinstance(tv, (_Rng, _Arr)) else None
+            fa = (fv.arr() if isinstance(fv, _Rng) else fv) if isinstance(fv, (_Rng, _Arr)) else None
+            out = []
+            for i in range(ca.nr):
+                row = []
+                for j in range(ca.nc):
+                    cv = ca.v[i][j]
+                    if isinstance(cv, _ErrV):
+                        row.append(cv)
+                        continue
+                    try:
+                        b_ = _bool(cv)
+                    except _XE as e:
+                        row.append(_ErrV(e.code))
+                        continue
+                    s_, sa = (tv, ta) if b_ else (fv, fa)
+                    row.append(sa.v[i if sa.nr > 1 else 0][j if sa.nc > 1 else 0] if sa is not None else s_)
+                out.append(row)
+            return _Arr(out)
+        c = _bool(c0)
         if c:
             return a[1]() if len(a) > 1 and a[1] is not None else True
         return a[2]() if len(a) > 2 and a[2] is not None else False
@@ -2012,11 +2037,26 @@ def _fn(bk, name, args):
                 p *= _num(x) if isinstance(x, (int, float, bool)) and x is not None else 0.0
             tot += p
         return tot
+    if N == "N":          # [2026-12-11] N(값) · N(+범위) — 수는 그대로, 참 · 거짓 = 1 · 0, 글자 · 빈칸 = 0 (배열이면 칸마다)
+        v = a[0]()
+
+        def _n1(x_):
+            if isinstance(x_, _ErrV):
+                return x_
+            return float(x_) if isinstance(x_, (int, float)) else 0.0
+        if isinstance(v, (_Rng, _Arr)) and (v.nr > 1 or v.nc > 1):
+            va = v.arr() if isinstance(v, _Rng) else v
+            return _Arr([[_n1(x_) for x_ in row_] for row_ in va.v])
+        return _n1(_scalar(v))
     one = {"ABS": abs, "SQRT": None, "EXP": None, "LN": None, "LOG10": None, "SIN": _m.sin, "COS": _m.cos, "TAN": _m.tan,
            "TANH": _m.tanh, "SINH": None, "COSH": None, "RADIANS": _m.radians, "DEGREES": _m.degrees, "INT": None,
            "SIGN": None, "ATAN": _m.atan, "ASIN": None, "ACOS": None, "GAMMA": None, "EVEN": None, "ODD": None}
     if N in one:
-        x = _num(_scalar(a[0]()))
+        x0 = a[0]()
+        if N == "ABS" and isinstance(x0, (_Rng, _Arr)) and (x0.nr > 1 or x0.nc > 1):      # [2026-12-11] 배열 수식 안 ABS(범위 − 값) — 칸마다
+            xa = x0.arr() if isinstance(x0, _Rng) else x0
+            return _Arr([[(v_ if isinstance(v_, _ErrV) else abs(_num(v_))) for v_ in row_] for row_ in xa.v])
+        x = _num(_scalar(x0))
         try:
             if N == "SQRT":
                 if x < 0:
@@ -2127,6 +2167,10 @@ class _Book:
                         v = " " + v
                     if hasattr(v, "__class__") and v.__class__.__name__ == "CellRichText":
                         v = str(v)
+                    if hasattr(v, "__class__") and v.__class__.__name__ == "ArrayFormula":      # [2026-12-11] 배열 수식 {=MAX(IF(…))} — 수식 글자로
+                        v = str(getattr(v, "text", "") or "")
+                        if v and not v.startswith("="):
+                            v = "=" + v
                     self.cells[(ws.title, c.row, c.column)] = v
         try:
             items = wb.defined_names.items()
@@ -2574,9 +2618,44 @@ def xl_cache(xlsx_bytes):
         if _re.search(r"</f>\s*<v>[^<]", zin.read(fn).decode("utf-8", "ignore")):   # 빈 <v></v> 는 값 없음
             return xlsx_bytes
     wb, res = evaluate(xlsx_bytes)
+    # [2026-12-11] 계산기가 못 푼 칸 (오류) 에 기대는 칸은 IFERROR 등으로 값이 나와도 믿을 수 없음 (틀린 값이 파일에 남음 — 16 · 17 · 31 에서 확인)
+    #   → 못 푼 칸을 직접 · 간접으로 참조하는 칸은 모두 값을 넣지 않음 (Excel 로 열면 원래대로 다시 계산)
+    bad = set(k for k, v in res.items() if isinstance(v, _ErrV) or v is None)
+    if bad:
+        bk_ = wb._pjx_book
+        dep = {}
+        for k in res:
+            if k in bad:
+                continue
+            rs = []
+            for rg in _refs(bk_, bk_.cells.get(k), k[0]):
+                rs.append((rg.sh, min(rg.r1, rg.r2), max(rg.r1, rg.r2), min(rg.c1, rg.c2), max(rg.c1, rg.c2)))
+            if rs:
+                dep[k] = rs
+        grew = True
+        while grew:
+            grew = False
+            bysh = {}
+            for (s_, r_, c_) in bad:
+                bysh.setdefault(s_, []).append((r_, c_))
+            for k, rs in list(dep.items()):
+                hit = False
+                for (s_, r1, r2, c1, c2) in rs:
+                    if s_ not in bysh:
+                        continue
+                    if (r2 - r1 + 1) * (c2 - c1 + 1) <= 64:
+                        hit = any((s_, rr, cc) in bad for rr in range(r1, r2 + 1) for cc in range(c1, c2 + 1))
+                    else:
+                        hit = any(r1 <= rr <= r2 and c1 <= cc <= c2 for (rr, cc) in bysh[s_])
+                    if hit:
+                        break
+                if hit:
+                    bad.add(k)
+                    del dep[k]
+                    grew = True
     by_sheet = {}
     for (sh, r, c), v in res.items():
-        if isinstance(v, _ErrV) or v is None:
+        if (sh, r, c) in bad or isinstance(v, _ErrV) or v is None:
             continue
         by_sheet.setdefault(sh, {})[f"{_n2col(c)}{r}"] = v
 
@@ -2855,6 +2934,7 @@ def _pj_block():
     _pj_patch_eqimg()
     _pj_patch_mpl_lock()
     _pj_patch_latex()
+    _pj_patch_uncaught()
     _pj_mpl_cache_clear()
 
 
@@ -2944,6 +3024,51 @@ def _pj_tex_split(s, lim=60):
     if len(out) == 1:
         return out[0]
     return "\\begin{gathered}" + " \\\\ ".join(out) + "\\end{gathered}"
+
+
+def _pj_friendly_error(ex):
+    """[2026-12-11] 입력값이 계산할 수 있는 범위를 벗어나 생긴 수치 오류 (지수 · 쌍곡선 함수 넘침, 0 으로 나눔, 해 찾기 실패, 그림 크기 초과) →
+    빨간 오류 화면 (Traceback) 대신 '입력값을 확인하세요' 안내 상자. 그 밖의 오류 (프로그램 잘못) 는 그대로 보여 줌. 돌려줌 : 안내 상자로 처리했으면 True"""
+    import streamlit as _st
+    msg = str(ex)
+    nm = type(ex).__name__
+    num = isinstance(ex, (OverflowError, ZeroDivisionError, FloatingPointError))
+    if not num and isinstance(ex, ValueError):
+        num = any(k in msg for k in ("math domain", "different signs", "Image size", "exceeds limit", "Axis limits cannot be NaN", "must be finite",
+                                     "cannot convert float", "negative number", "must be positive", "Maximum allowed size"))
+    if not num:
+        num = "DecompressionBomb" in nm or "int too big" in msg or "Result too large" in msg
+    if not num:
+        return False
+    try:
+        _st.error("⚠️ **입력값이 계산할 수 있는 범위를 벗어났습니다.** 방금 바꾼 입력값 (아주 크거나 아주 작은 값, 0 · 음수) 을 확인해 주세요 — "
+                  "값을 고치면 다시 계산합니다.\n\n" + f"(계산 중 생긴 문제 : {nm} — {msg[:160]})")
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _pj_patch_uncaught():
+    """[2026-12-11] 잡히지 않은 수치 오류를 안내 상자로 — Streamlit 의 '오류 화면 그리기' 를 감쌈 (프로세스에 한 번, 판정 함수는 늘 최신 것)"""
+    import sys as _sys
+    _sys._pj_friendly_error = _pj_friendly_error
+    try:
+        import streamlit.error_util as _eu
+        if getattr(_eu, "_pj_wrapped", False):
+            return
+        _orig = _eu.show_uncaught_app_exception
+
+        def _show(ex):
+            try:
+                if _sys._pj_friendly_error(ex):
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            _orig(ex)
+        _eu.show_uncaught_app_exception = _show
+        _eu._pj_wrapped = True
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _pj_patch_latex():
@@ -3126,7 +3251,29 @@ def _pj_patch_eqimg():
     def urlopen(url, *a, **k):
         u = getattr(url, "full_url", url)
         if isinstance(u, str) and "latex.codecogs.com" in u:
+            # [2026-12-11] 같은 수식은 한 번만 그림 — 서버 프로세스 공용 기억 (최근 6,000 개 · 32 MB 까지).
+            #   앱마다 둔 기억 (400 개) 보다 수식이 많은 보고서 (28번 등) 는 화면을 다시 그릴 때마다 수식을 전부 새로 그려 1 분 넘게 걸렸음
+            import sys as _sys3, collections as _co3
+            ec = getattr(_sys3, "_pj_eq_cache", None)
+            if ec is None:
+                ec = _sys3._pj_eq_cache = {"d": _co3.OrderedDict(), "n": 0}
+            data = ec["d"].get(u)
+            if data is not None:
+                try:
+                    ec["d"].move_to_end(u)
+                except Exception:  # noqa: BLE001
+                    pass
+                return _Resp(data)
             data = _render(u)
+            if data is not None:
+                try:
+                    ec["d"][u] = data
+                    ec["n"] += len(data)
+                    while ec["d"] and (len(ec["d"]) > 6000 or ec["n"] > 32 * 1024 * 1024):
+                        _k, _v = ec["d"].popitem(last=False)
+                        ec["n"] -= len(_v)
+                except Exception:  # noqa: BLE001
+                    pass
             if data is None:
                 import urllib.error as _ue
                 raise _ue.URLError("수식 그림 생성 실패 (외부 서버 미사용)")
@@ -4978,7 +5125,7 @@ REPORT_DATA = [
                 ["대상 규모", "소규모 사업, 점·사용 면적이 상대적으로 작은 경우", "일정 규모 이상의 대규모 사업, 면적이 넓은 경우"],
                 ["환경 영향", "해양 환경에 미치는 영향이 경미할 것으로 예상되는 사업", "해양 환경 및 생태계에 상당한 영향을 미칠 우려가 있는 사업"],
                 ["조사 항목", "필수 항목 위주의 비교적 간소화된 해양 조사", "수질, 저질, 동식물 플랑크톤, 저서생물 등 광범위하고 정밀한 조사"],
-                ["소요 기간", "상대적으로 짧음 (수주 ~ 수개월)", "4계절 조사가 필요할 수도 있어 매우 김 (수개월 ~ 1년 이상)"],
+                ["소요 기간", "상대적으로 짧음 (수주 ∼ 수개월)", "4계절 조사가 필요할 수도 있어 매우 김 (수개월 ∼ 1년 이상)"],
                 ["비용 (수수료)", "합리적인 수준", "조사 항목에 비례하여 비용 단가 가중"]
             ]
         },
@@ -6550,14 +6697,14 @@ with st.expander("5. 일반 및 간이 해양 이용협의 및 해양 이용영�
             "소규모 사업, 점·사용 면적이 상대적으로 작은 경우",
             "해양 환경에 미치는 영향이 경미할 것으로 예상되는 사업",
             "필수 항목 위주의 비교적 간소화된 해양 조사",
-            "상대적으로 짧음 (수주 ~ 수개월)",
+            "상대적으로 짧음 (수주 ∼ 수개월)",
             "합리적인 수준"
         ],
         "일반 해양 이용협의": [
             "일정 규모 이상의 대규모 사업, 면적이 넓은 경우",
             "해양 환경 및 생태계에 상당한 영향을 미칠 우려가 있는 사업",
             "수질, 저질, 동식물 플랑크톤, 저서생물 등 광범위하고 정밀한 조사",
-            "4계절 조사가 필요할 수도 있어 매우 김 (수개월 ~ 1년 이상)",
+            "4계절 조사가 필요할 수도 있어 매우 김 (수개월 ∼ 1년 이상)",
             "조사 항목에 비례하여 비용 단가 가중"
         ]
     })
